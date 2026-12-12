@@ -48,6 +48,8 @@ class DedupApp(ctk.CTk):
         self.threshold = tk.DoubleVar(value=DEFAULT_THRESHOLD)
         self.status = tk.StringVar(value="请选择标准模板 Excel（须含工作表「正式题目」）")
         self.busy = False
+        # 模型配置面板是否展开：仅在开启语义查重且尚未配好模型时默认展开
+        self._embed_expanded = bool(self.cfg.semantic_enabled and not self.cfg.embed_enabled)
         # 当前滑条过滤后的题对；比对窗按这个顺序翻
         self._visible: list = []
         self._compare_idx: int | None = None
@@ -85,8 +87,8 @@ class DedupApp(ctk.CTk):
         steps.pack(fill="x", padx=4, pady=(0, 8))
         step_font = ctk.CTkFont(size=13)
         for line in (
-            "1、下载模板并按格式填写试题。",
-            "2、先配置向量模型（推荐 Qwen3-Embedding-8B）再做语义查重；也可关闭语义查重，仅用文本（BM25）。",
+            "1、下载模板并按格式填写试题，选择 Excel 后即可直接开始查重（默认文本 BM25，无需配置）。",
+            "2、若对文本查重结果不满意，可勾选「开启语义查重」配置向量模型（推荐 Qwen3-Embedding-8B）后再查重。",
             "3、查重结束后调节相似度滑轨；双击或回车打开左右比对，可用上一对 / 下一对连续复核。",
             "4、备注：系统通过题干 + 非空选项进行比较。",
         ):
@@ -94,26 +96,41 @@ class DedupApp(ctk.CTk):
                 steps, text=line, font=step_font, text_color=("gray25", "gray75"), anchor="w"
             ).pack(anchor="w", pady=1)
 
-        # 向量配置在上，选文件紧挨开始按钮
+        # 向量配置默认折叠（仅勾选「开启语义查重」时展开），选文件紧挨开始按钮
         emb = ctk.CTkFrame(root)
         emb.pack(fill="x", **pad)
 
-        sem_row = ctk.CTkFrame(emb, fg_color="transparent")
-        sem_row.pack(fill="x", padx=8, pady=(10, 4))
-        ctk.CTkCheckBox(
-            sem_row,
+        self.sem_row = ctk.CTkFrame(emb, fg_color="transparent")
+        self.sem_row.pack(fill="x", padx=8, pady=(10, 10))
+        self.chk_semantic = ctk.CTkCheckBox(
+            self.sem_row,
             text="开启语义查重",
             variable=self.semantic_var,
+            command=self._on_toggle_semantic,
             width=130,
-        ).pack(side="left")
-        ctk.CTkLabel(
-            sem_row,
-            text="关闭后走文本（BM25），下方向量配置会保留",
+        )
+        self.chk_semantic.pack(side="left")
+        self.lbl_sem_hint = ctk.CTkLabel(
+            self.sem_row,
+            text="",
             text_color=("gray40", "gray65"),
             anchor="w",
-        ).pack(side="left", padx=(8, 0))
+        )
+        self.lbl_sem_hint.pack(side="left", padx=(8, 0))
+        # 开启语义查重后提供手动折叠/展开模型配置的按钮，减少查重时的视觉干扰
+        self.btn_toggle_cfg = ctk.CTkButton(
+            self.sem_row,
+            text="展开配置 ▼",
+            width=96,
+            height=26,
+            command=self._on_toggle_embed_panel,
+            **_IO_BTN,
+        )
 
-        url_row = ctk.CTkFrame(emb, fg_color="transparent")
+        # 模型配置子面板：随语义开关折叠 / 展开
+        self.embed_panel = ctk.CTkFrame(emb, fg_color="transparent")
+
+        url_row = ctk.CTkFrame(self.embed_panel, fg_color="transparent")
         url_row.pack(fill="x", padx=8, pady=(4, 4))
         ctk.CTkLabel(url_row, text="向量服务 URL", width=100, anchor="w").pack(side="left")
         ctk.CTkEntry(
@@ -122,7 +139,7 @@ class DedupApp(ctk.CTk):
             placeholder_text="http://127.0.0.1:11434/v1 或 https://api.siliconflow.cn/v1",
         ).pack(side="left", fill="x", expand=True, padx=(6, 0))
 
-        mk_row = ctk.CTkFrame(emb, fg_color="transparent")
+        mk_row = ctk.CTkFrame(self.embed_panel, fg_color="transparent")
         mk_row.pack(fill="x", padx=8, pady=(4, 4))
         ctk.CTkLabel(mk_row, text="模型", width=100, anchor="w").pack(side="left")
         ctk.CTkEntry(
@@ -137,7 +154,7 @@ class DedupApp(ctk.CTk):
             width=240,
         ).pack(side="left", padx=(6, 0))
 
-        btn_row = ctk.CTkFrame(emb, fg_color="transparent")
+        btn_row = ctk.CTkFrame(self.embed_panel, fg_color="transparent")
         btn_row.pack(fill="x", padx=8, pady=(0, 10))
         # 与上一行「模型」标签齐平，窄窗口也不挤掉输入框
         ctk.CTkLabel(btn_row, text="", width=100).pack(side="left")
@@ -151,6 +168,9 @@ class DedupApp(ctk.CTk):
             btn_row, text="清空配置", width=90, command=self._clear_cfg, **_IO_BTN
         )
         self.btn_clear.pack(side="left", padx=(8, 0))
+
+        # 按当前开关状态决定初始是否展开模型配置
+        self._apply_semantic_panel()
 
         file_row = ctk.CTkFrame(root)
         file_row.pack(fill="x", **pad)
@@ -284,6 +304,66 @@ class DedupApp(ctk.CTk):
         self.tree.bind("<Double-1>", self._on_tree_open)
         self.tree.bind("<Return>", self._on_tree_open)
 
+    def _has_form_embed_cfg(self) -> bool:
+        """当前表单是否已填写向量服务 URL 和模型名。"""
+        return bool(self.url_var.get().strip() and self.model_var.get().strip())
+
+    def _apply_semantic_panel(self) -> None:
+        """根据语义查重开关与手动折叠状态，更新配置面板、折叠按钮与提示文案。"""
+        enabled = bool(self.semantic_var.get())
+        if not enabled:
+            self._embed_expanded = False
+            self.embed_panel.pack_forget()
+            self.btn_toggle_cfg.pack_forget()
+            self.sem_row.pack_configure(pady=(10, 10))
+            self.lbl_sem_hint.configure(
+                text="默认使用文本（BM25）查重；若效果不满意，可勾选开启并配置向量模型"
+            )
+            return
+
+        # 语义查重已开启：右侧常驻手动折叠/展开按钮
+        self.btn_toggle_cfg.pack(side="right")
+        model_name = self.model_var.get().strip()
+        if self._embed_expanded:
+            self.btn_toggle_cfg.configure(text="收起配置 ▲")
+            self.sem_row.pack_configure(pady=(10, 4))
+            self.lbl_sem_hint.configure(text="关闭后切回文本（BM25），已填向量配置会保留")
+            self.embed_panel.pack(fill="x")
+        else:
+            self.btn_toggle_cfg.configure(text="展开配置 ▼")
+            self.embed_panel.pack_forget()
+            self.sem_row.pack_configure(pady=(10, 10))
+            if self._has_form_embed_cfg():
+                self.lbl_sem_hint.configure(
+                    text=f"当前模型：{model_name}（配置已折叠，查重将走语义）"
+                )
+            else:
+                self.lbl_sem_hint.configure(text="尚未配置向量模型，请点击右侧「展开配置」填写")
+
+    def _on_toggle_embed_panel(self) -> None:
+        """手动折叠或展开模型配置区域。"""
+        if not self.semantic_var.get():
+            return
+        self._embed_expanded = not self._embed_expanded
+        self._apply_semantic_panel()
+
+    def _on_toggle_semantic(self) -> None:
+        """切换语义查重开关：未配模型时自动展开，已配模型时保持折叠；关闭时记住开关状态。"""
+        enabled = bool(self.semantic_var.get())
+        if enabled:
+            # 尚未填好 URL+模型时自动展开方便填写；已填好则保持折叠避免干扰
+            self._embed_expanded = not self._has_form_embed_cfg()
+        else:
+            self._embed_expanded = False
+            if self.cfg.semantic_enabled:
+                # 折叠后不再显示保存按钮，直接把关闭状态写入已保存配置（不动未保存的输入框内容）
+                self.cfg.semantic_enabled = False
+                try:
+                    save_config(self.cfg)
+                except OSError:
+                    pass
+        self._apply_semantic_panel()
+
     def _sync_cfg_from_form(self) -> None:
         self.cfg.semantic_enabled = bool(self.semantic_var.get())
         self.cfg.embed_base_url = self.url_var.get().strip()
@@ -291,6 +371,7 @@ class DedupApp(ctk.CTk):
         self.cfg.embed_api_key = self.key_var.get().strip()
 
     def _set_cfg_btns(self, state: str) -> None:
+        self.chk_semantic.configure(state=state)
         self.btn_test.configure(state=state)
         self.btn_save.configure(state=state)
         self.btn_clear.configure(state=state)
@@ -394,6 +475,9 @@ class DedupApp(ctk.CTk):
         self.btn_run.configure(state="normal")
         self._set_cfg_btns("normal")
         self._write_cfg("验证通过，已保存", f"向量服务可用，维度 {dim}。")
+        # 验证保存通过后自动收起配置面板，减少后续查重干扰
+        self._embed_expanded = False
+        self._apply_semantic_panel()
         self.status.set("向量服务验证通过")
 
     def _save_failed(self, msg: str) -> None:
@@ -415,12 +499,13 @@ class DedupApp(ctk.CTk):
         if self.busy:
             messagebox.showwarning("请稍候", "正在处理，请完成后再清空。")
             return
-        self.semantic_var.set(True)
+        self.semantic_var.set(False)
         self.url_var.set("")
         self.model_var.set("")
         self.key_var.set("")
+        self._apply_semantic_panel()
         self._sync_cfg_from_form()
-        self._write_cfg("已清空", "向量配置已清空，查重将只使用文本相似度。")
+        self._write_cfg("已清空", "向量配置已清空并关闭语义查重，当前将使用文本（BM25）查重。")
         self.status.set("向量配置已清空")
 
     def _pick_file(self) -> None:

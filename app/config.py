@@ -39,8 +39,8 @@ class AppConfig:
     embed_base_url: str = ""
     embed_model: str = ""
     embed_api_key: str = ""
-    # 默认开语义；关掉后即使填了向量服务也走 BM25，配置仍保留
-    semantic_enabled: bool = True
+    # 默认关闭语义查重（先用本地 BM25）；开启并配置向量服务后走语义，关闭时配置仍保留
+    semantic_enabled: bool = False
 
     @property
     def embed_enabled(self) -> bool:
@@ -68,9 +68,11 @@ def load_config() -> AppConfig:
     cfg.embed_base_url = str(raw.get("embed_base_url", "") or "")
     cfg.embed_model = str(raw.get("embed_model", "") or "")
     cfg.embed_api_key = str(raw.get("embed_api_key", "") or "")
-    # 旧配置没有该键时默认开启，避免升级后悄悄关掉语义
-    sem = raw.get("semantic_enabled", True)
-    cfg.semantic_enabled = True if sem is None else bool(sem)
+    # 旧配置没有该键时：已配好 URL 和模型则保持开启，否则默认关闭
+    if "semantic_enabled" in raw and raw["semantic_enabled"] is not None:
+        cfg.semantic_enabled = bool(raw["semantic_enabled"])
+    else:
+        cfg.semantic_enabled = bool(cfg.embed_base_url.strip() and cfg.embed_model.strip())
     return cfg
 
 
